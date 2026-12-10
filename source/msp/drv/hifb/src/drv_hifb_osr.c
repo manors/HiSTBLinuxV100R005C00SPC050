@@ -75,7 +75,7 @@ Date                Author                Modification
 
 /***************************** Macro Definition ******************************/
 
-//#define CFG_HIFB_SUPPORT_CONSOLE
+#define CFG_HIFB_SUPPORT_CONSOLE
 //#define CFG_HIFB_PROC_DEBUG
 
 /**
@@ -4886,6 +4886,7 @@ static HI_S32 DRV_HIFB_SetCmapColor(unsigned regno, unsigned red, unsigned green
             {
                 /* 1:5:5:5 */
                 ((u32*) (info->pseudo_palette))[regno] =
+                    0x8000 |
                     ((red   & 0xf800) >>  1) |
                     ((green & 0xf800) >>  6) |
                     ((blue  & 0xf800) >> 11);
@@ -5171,9 +5172,9 @@ static HI_S32 DRV_HIFB_InitLayerInfo(HI_U32 u32LayerID)
 
     par->stRunInfo.bModifying               = HI_FALSE;
     par->stRunInfo.u32ParamModifyMask       = 0;
-    par->stExtendInfo.stAlpha.bAlphaEnable  = HI_TRUE;
+    par->stExtendInfo.stAlpha.bAlphaEnable  = HI_FALSE;
     par->stExtendInfo.stAlpha.bAlphaChannel = HI_FALSE;
-    par->stExtendInfo.stAlpha.u8Alpha0      = HIFB_ALPHA_TRANSPARENT;
+    par->stExtendInfo.stAlpha.u8Alpha0      = HIFB_ALPHA_OPAQUE;
     par->stExtendInfo.stAlpha.u8Alpha1      = HIFB_ALPHA_OPAQUE;
     par->stExtendInfo.stAlpha.u8GlobalAlpha = HIFB_ALPHA_OPAQUE;
     g_stDrvAdpCallBackFunction.HIFB_DRV_SetLayerAlpha(par->stBaseInfo.u32LayerID, &par->stExtendInfo.stAlpha);
@@ -5236,7 +5237,7 @@ static HI_S32 DRV_HIFB_GetLayerBufferInfo(HI_U32 u32LayerID)
     LayerBufferNewSize = HI_HIFB_GetMemSize(MemStride,info->var.yres_virtual);
     LayerBufferOldSize = info->fix.smem_len;
 
-    if (LayerBufferOldSize >= LayerBufferNewSize)
+    if ((NULL != info->screen_base) && (LayerBufferOldSize >= LayerBufferNewSize))
     {
        return HI_SUCCESS;
     }
@@ -5644,6 +5645,18 @@ static inline HI_S32 DRV_HIFB_RegisterFrameBuffer(HI_U32 u32LayerId)
     s_stLayer[u32LayerId].pstInfo = FbInfo;
 
     FbInfo->fix    = gs_stDefFix;
+    if (IS_HD_LAYER(u32LayerId))
+    {
+        FbInfo->var = s_stDefVar[HIFB_LAYER_TYPE_HD];
+    }
+    else if (IS_SD_LAYER(u32LayerId))
+    {
+        FbInfo->var = s_stDefVar[HIFB_LAYER_TYPE_SD];
+    }
+    else
+    {
+        FbInfo->var = s_stDefVar[HIFB_LAYER_TYPE_AD];
+    }
     FbInfo->fbops  = &s_sthifbops;
     FbInfo->flags  = FBINFO_FLAG_DEFAULT | FBINFO_HWACCEL_YPAN | FBINFO_HWACCEL_XPAN;
     FbInfo->pseudo_palette = (HI_U8*)(FbInfo->par) + sizeof(HIFB_PAR_S);

@@ -252,8 +252,21 @@ void bl31_plat_arch_setup(void)
 	  initial page tables. To simplify the implemention, we fix the dtb location
 	  to the tail of TAG params area.
 	*/
+	if (!fdt) {
+		uintptr_t p;
+		for (p = (bl33_dst + bl33_size - 40) & ~3UL; p >= bl33_dst; p -= 4) {
+			if (*(uint32_t *)p == 0xedfe0dd0) {
+				uint32_t tsz = __builtin_bswap32(*(uint32_t *)(p + 4));
+				if (tsz > 0x100 && tsz <= fdt_max_size && (p + tsz) <= (bl33_dst + bl33_size)) {
+					fdt = p;
+					INFO("Found appended dtb at 0x%lx, size %u\n", fdt, tsz);
+					break;
+				}
+			}
+		}
+	}
 	INFO("Move dtb from 0x%lx to 0x%lx, %u Bytes\n", fdt, atags_end, fdt_max_size);
-	memmove(atags_end, fdt, fdt_max_size);
+	memmove((void *)atags_end, (void *)fdt, fdt_max_size);
 	flush_dcache_range(atags_end, fdt_max_size);
 	bl33_image_ep_info.args.arg0 = atags_end;
 }

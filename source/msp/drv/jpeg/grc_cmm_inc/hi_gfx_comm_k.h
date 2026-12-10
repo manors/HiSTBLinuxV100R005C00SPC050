@@ -826,22 +826,26 @@ static inline HI_S32 HI_GFX_MapToUser(HI_U32 u32PhyAddr,struct vm_area_struct *v
         return HI_FAILURE;
     }
 
-    if (Size != (vma->vm_end - vma->vm_start))
+    if (Size < (vma->vm_end - vma->vm_start))
     {
         return -EINVAL;
     }
 
     /**<--check valid_mmap_phys_addr_range() >**/
-    if (!((vma->vm_pgoff + (Size >> PAGE_SHIFT)) <= (1 + (PHYS_MASK >> PAGE_SHIFT))))
+    if (!((vma->vm_pgoff + ((vma->vm_end - vma->vm_start) >> PAGE_SHIFT)) <= (1 + (PHYS_MASK >> PAGE_SHIFT))))
     {
-        return EINVAL;
+        return -EINVAL;
     }
 
     for_each_sg(pTable->sgl, sg, pTable->nents, u32Cnt)
     {
+        if (addr >= vma->vm_end)
+            break;
         page    = sg_page(sg);
         pfn     = page_to_pfn(page);
         u32Len  = PAGE_ALIGN(sg->length);
+        if (u32Len > (vma->vm_end - addr))
+            u32Len = vma->vm_end - addr;
         remap_pfn_range(vma, addr, pfn, u32Len,vma->vm_page_prot);
         addr = addr + u32Len;
     }

@@ -151,7 +151,7 @@ endif
 .PHONY:  linux linux_clean
 
 linux:
-	$(AT)make -C $(KERNEL_DIR) all
+	$(AT)$(MAKE) -C $(KERNEL_DIR) all
 
 linux_clean:
 	$(AT)make -C $(KERNEL_DIR) clean

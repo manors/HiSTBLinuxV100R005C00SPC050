@@ -101,6 +101,9 @@ config FRAMEBUFFER_CONSOLE
 	select VT_HW_CONSOLE_BINDING
 	select CRC32
 	select FONT_SUPPORT
+	select FB_CFB_FILLRECT
+	select FB_CFB_COPYAREA
+	select FB_CFB_IMAGEBLIT
 	help
 	  Low-level framebuffer-based console driver.
 
