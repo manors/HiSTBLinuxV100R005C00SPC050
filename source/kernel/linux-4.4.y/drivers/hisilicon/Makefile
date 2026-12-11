@@ -13,6 +13,8 @@ endif
 obj-$(CONFIG_TEE)			+= tee/
 obj-$(CONFIG_REGULATOR)			+= regulator/
 obj-$(CONFIG_HASH_VRF_DEV)		+= hash_vrf_dev/
+ifndef CONFIG_HI3798MV300_THERMAL
 obj-$(CONFIG_THERMAL)			+= thermal/
+endif
 obj-$(CONFIG_PCIE_HISILICON)		+= pcie/
 obj-$(CONFIG_DEVFREQ_GOV_GPU_ONDEMAND)	+= devfreq/
