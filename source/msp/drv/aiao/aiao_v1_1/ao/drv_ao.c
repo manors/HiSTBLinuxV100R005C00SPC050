@@ -1071,7 +1071,11 @@ HI_S32 AO_SND_GetAlsaTrackDelayMs(HI_UNF_SND_E enSound, HI_U32* pu32DelayMs)
 
     CHECK_AO_SNDCARD(enSound);
     CHECK_AO_NULL_PTR(pu32DelayMs);
-    CHECK_AO_NULL_PTR(pCard);
+    if (HI_NULL == pCard)
+    {
+        *pu32DelayMs = 0;
+        return HI_SUCCESS;
+    }
 
     for (u32TrackCount = 0; u32TrackCount < AO_MAX_TOTAL_TRACK_NUM; u32TrackCount++)
     {
@@ -3957,7 +3961,7 @@ static HI_S32 AO_Cast_ReleseData(HI_HANDLE hCast, AO_Cast_Data_Param_S* pstCastD
 
 #if (1 == HI_PROC_SUPPORT)
 /*********************************** Code ************************************/
-//zgjiere; proc兼容需求是否满足，起码风格类似于V1R1
+//zgjiere; proc鍏煎闇�姹傛槸鍚︽弧瓒筹紝璧风爜椋庢牸绫讳技浜嶸1R1
 static HI_BOOL bSaveThreadRunFlag = HI_FALSE;
 #ifdef __DPT__
 static HI_BOOL bSaveAefThreadRunFlag = HI_FALSE;
@@ -4317,7 +4321,7 @@ static HI_S32 SndProcSaveAefThread(void* Arg)
         goto Close_File;
     }
 
-    (HI_VOID)AO_Cast_SetAefBypass(stCastParam.hCast, pstThreadArg->bAefBypass);//应为false
+    (HI_VOID)AO_Cast_SetAefBypass(stCastParam.hCast, pstThreadArg->bAefBypass);//搴斾负false
 
     stCastInfo.hCast = stCastParam.hCast;
     s32Ret = AO_Cast_GetInfo(stCastInfo.hCast, &stCastInfo);

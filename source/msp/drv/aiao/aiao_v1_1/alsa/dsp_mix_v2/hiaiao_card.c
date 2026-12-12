@@ -1,5 +1,7 @@
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/of_device.h>
 #include <sound/soc.h>
 #ifdef HI_ALSA_TLV320_SUPPORT
 #include "alsa_i2c.h"
@@ -215,6 +217,9 @@ int hisndcard_init(void)
     {
         return -ENOMEM;
     }
+
+    of_dma_configure(&hisi_snd_device->dev, NULL);
+    dma_coerce_mask_and_coherent(&hisi_snd_device->dev, DMA_BIT_MASK(32));
 
     ret = platform_device_add(hisi_snd_device);
     if (ret)
