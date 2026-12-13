@@ -1194,7 +1194,6 @@ static void HIFBBlockHandler(ScreenPtr pScreen, void *pTimeout)
                 rect.u32Height = (HI_U32)(y2 - y1);
 
                 HI_TDE2_WaitAllDone();
-                ioctl(pHifb->fb_fd, FBIOGET_VBLANK_HIFB, NULL);
                 job = HI_TDE2_BeginJob();
                 if (job != HI_ERR_TDE_INVALID_HANDLE) {
                     HI_TDE2_QuickCopy(job, &src, &rect, &dst, &rect);
