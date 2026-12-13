@@ -99,16 +99,27 @@ static HI_UNF_ENC_FMT_E select_preferred_fmt(const HI_UNF_EDID_BASE_INFO_S *cap)
 static void resize_fb0(HI_U32 w, HI_U32 h)
 {
     int fd = open("/dev/fb0", O_RDWR);
+    struct fb_fix_screeninfo finfo;
     struct fb_var_screeninfo vinfo;
     if (fd < 0) return;
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
-        if (vinfo.xres != w || vinfo.yres != h) {
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
+        ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
+        HI_U32 target_bpp = ((w * h * 4u) <= finfo.smem_len) ? 32u : 16u;
+        if (vinfo.xres != w || vinfo.yres != h || vinfo.bits_per_pixel != target_bpp) {
             vinfo.xres = w;
             vinfo.yres = h;
             vinfo.xres_virtual = w;
             vinfo.yres_virtual = h;
+            vinfo.bits_per_pixel = target_bpp;
+            if (target_bpp == 32u) {
+                vinfo.red.offset = 16;   vinfo.red.length = 8;   vinfo.red.msb_right = 0;
+                vinfo.green.offset = 8;  vinfo.green.length = 8; vinfo.green.msb_right = 0;
+                vinfo.blue.offset = 0;   vinfo.blue.length = 8;  vinfo.blue.msb_right = 0;
+                vinfo.transp.offset = 24; vinfo.transp.length = 8; vinfo.transp.msb_right = 0;
+            }
             vinfo.activate = FB_ACTIVATE_NOW;
-            ioctl(fd, FBIOPUT_VSCREENINFO, &vinfo);
+            if (ioctl(fd, FBIOPUT_VSCREENINFO, &vinfo) < 0)
+                perror("FBIOPUT_VSCREENINFO");
         }
     }
     close(fd);
