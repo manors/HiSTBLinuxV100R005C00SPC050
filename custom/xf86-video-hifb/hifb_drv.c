@@ -27,9 +27,14 @@
 #include "colormapst.h"
 #include "fb.h"
 #include "exa.h"
+#include "damage.h"
 #include "xf86xv.h"
 #include "fourcc.h"
 #include <X11/extensions/Xv.h>
+
+#ifndef FBIOGET_VBLANK_HIFB
+#define FBIOGET_VBLANK_HIFB _IO('F', 100)
+#endif
 
 #include "hi_type.h"
 #include "hi_common.h"
@@ -98,6 +103,15 @@ typedef struct {
     uint32_t xv_phys;
     uint8_t *xv_virt;
     uint32_t xv_size;
+
+    /* TearFree (offscreen shadow + VSync TDE2 QuickCopy) */
+    uint32_t shadow_phys;
+    void *shadow_virt;
+    uint32_t shadow_size;
+    int tearfree_active;
+    DamagePtr pDamage;
+    CreateScreenResourcesProcPtr CreateScreenResources;
+    ScreenBlockHandlerProcPtr BlockHandler;
 
     CloseScreenProcPtr CloseScreen;
 } HIFBRec, *HIFBPtr;
@@ -172,7 +186,7 @@ static Bool get_pixmap_surface(HIFBPtr pHifb, PixmapPtr pPix, TDE2_SURFACE_S *su
 
     pScreen = pPix->drawable.pScreen;
     if (pPix == pScreen->GetScreenPixmap(pScreen)) {
-        surf->u32PhyAddr = pHifb->fb_phys;
+        surf->u32PhyAddr = pHifb->tearfree_active ? pHifb->shadow_phys : pHifb->fb_phys;
         surf->u32Stride = pHifb->fix.line_length;
         surf->u32Width = pHifb->var.xres;
         surf->u32Height = pHifb->var.yres;
@@ -343,15 +357,16 @@ static Bool HIFBModifyPixmapHeader(PixmapPtr pPixmap, int width, int height,
     if (bitsPerPixel > 0) pPixmap->drawable.bitsPerPixel = bitsPerPixel;
     if (devKind > 0) pPixmap->devKind = devKind;
 
-    if (pPixData == pHifb->fb_virt) {
+    if (pPixData == pHifb->fb_virt ||
+        (pHifb->tearfree_active && pPixData == pHifb->shadow_virt)) {
         if (priv->owns_virt && priv->virt)
             free(priv->virt);
         priv->owns_virt = 0;
         priv->is_screen = 1;
         priv->is_mmz = 1;
-        priv->virt = pHifb->fb_virt;
-        priv->phys = pHifb->fb_phys;
-        pPixmap->devPrivate.ptr = pHifb->fb_virt;
+        priv->virt = pHifb->tearfree_active ? pHifb->shadow_virt : pHifb->fb_virt;
+        priv->phys = pHifb->tearfree_active ? pHifb->shadow_phys : pHifb->fb_phys;
+        pPixmap->devPrivate.ptr = priv->virt;
         return TRUE;
     }
 
@@ -419,7 +434,7 @@ static Bool HIFBPrepareAccess(PixmapPtr pPixmap, int index)
 
     if (pPixmap == pScreen->GetScreenPixmap(pScreen)) {
         HI_TDE2_WaitAllDone();
-        pPixmap->devPrivate.ptr = pHifb->fb_virt;
+        pPixmap->devPrivate.ptr = pHifb->tearfree_active ? pHifb->shadow_virt : pHifb->fb_virt;
         return TRUE;
     }
     if (!priv || !priv->virt)
@@ -588,7 +603,7 @@ static Bool HIFBUploadToScreen(PixmapPtr pDst, int x, int y, int w, int h,
         return FALSE;
 
     if (pDst == pScreen->GetScreenPixmap(pScreen)) {
-        dst_ptr = (uint8_t *)pHifb->fb_virt;
+        dst_ptr = (uint8_t *)(pHifb->tearfree_active ? pHifb->shadow_virt : pHifb->fb_virt);
         dst_pitch = (int)pHifb->fix.line_length;
     } else if (priv && priv->virt) {
         dst_ptr = (uint8_t *)priv->virt;
@@ -844,6 +859,8 @@ static int HIFBXvPutImage(ScrnInfoPtr pScrn,
     }
 
     HI_TDE2_EndJob(job, HI_FALSE, HI_TRUE, 100);
+    if (pHifb->tearfree_active && pDstPix == pDraw->pScreen->GetScreenPixmap(pDraw->pScreen))
+        DamageDamageRegion(&pDstPix->drawable, clipBoxes);
     return Success;
 }
 
@@ -1076,10 +1093,21 @@ static Bool HIFBCloseScreen(ScreenPtr pScreen)
     ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
     HIFBPtr pHifb = HIFBPTR(pScrn);
 
+    if (pHifb->pDamage) {
+        DamageDestroy(pHifb->pDamage);
+        pHifb->pDamage = NULL;
+    }
     if (pHifb->tde_open) {
         HI_TDE2_WaitAllDone();
         HI_TDE2_Close();
         pHifb->tde_open = 0;
+    }
+    if (pHifb->shadow_phys) {
+        HI_MMZ_Unmap(pHifb->shadow_phys);
+        HI_MMZ_Delete(pHifb->shadow_phys);
+        pHifb->shadow_phys = 0;
+        pHifb->shadow_virt = NULL;
+        pHifb->tearfree_active = 0;
     }
     if (pHifb->xv_phys) {
         HI_MMZ_Unmap(pHifb->xv_phys);
@@ -1101,8 +1129,81 @@ static Bool HIFBCloseScreen(ScreenPtr pScreen)
         close(pHifb->fb_fd);
         pHifb->fb_fd = -1;
     }
+    pScreen->BlockHandler = pHifb->BlockHandler;
+    pScreen->CreateScreenResources = pHifb->CreateScreenResources;
     pScreen->CloseScreen = pHifb->CloseScreen;
     return (*pScreen->CloseScreen)(pScreen);
+}
+
+static Bool HIFBCreateScreenResources(ScreenPtr pScreen)
+{
+    ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
+    HIFBPtr pHifb = HIFBPTR(pScrn);
+    Bool ret;
+
+    pScreen->CreateScreenResources = pHifb->CreateScreenResources;
+    ret = (*pScreen->CreateScreenResources)(pScreen);
+    pHifb->CreateScreenResources = pScreen->CreateScreenResources;
+    pScreen->CreateScreenResources = HIFBCreateScreenResources;
+
+    if (ret && pHifb->tearfree_active && !pHifb->pDamage) {
+        PixmapPtr pRoot = pScreen->GetScreenPixmap(pScreen);
+        pHifb->pDamage = DamageCreate(NULL, NULL, DamageReportNone, TRUE, pScreen, pScreen);
+        if (pHifb->pDamage && pRoot)
+            DamageRegister(&pRoot->drawable, pHifb->pDamage);
+    }
+    return ret;
+}
+
+static void HIFBBlockHandler(ScreenPtr pScreen, void *pTimeout)
+{
+    ScrnInfoPtr pScrn = xf86ScreenToScrn(pScreen);
+    HIFBPtr pHifb = HIFBPTR(pScrn);
+
+    pScreen->BlockHandler = pHifb->BlockHandler;
+    (*pScreen->BlockHandler)(pScreen, pTimeout);
+    pHifb->BlockHandler = pScreen->BlockHandler;
+    pScreen->BlockHandler = HIFBBlockHandler;
+
+    if (pHifb->tearfree_active && pHifb->pDamage) {
+        RegionPtr reg = DamageRegion(pHifb->pDamage);
+        if (RegionNotEmpty(reg)) {
+            BoxPtr ext = RegionExtents(reg);
+            int x1 = ext->x1 < 0 ? 0 : ext->x1;
+            int y1 = ext->y1 < 0 ? 0 : ext->y1;
+            int x2 = ext->x2 > (int)pHifb->var.xres ? (int)pHifb->var.xres : ext->x2;
+            int y2 = ext->y2 > (int)pHifb->var.yres ? (int)pHifb->var.yres : ext->y2;
+            if (x2 > x1 && y2 > y1) {
+                TDE2_SURFACE_S src = {0}, dst = {0};
+                TDE2_RECT_S rect;
+                TDE_HANDLE job;
+
+                src.u32PhyAddr = pHifb->shadow_phys;
+                src.u32Stride = pHifb->fix.line_length;
+                src.u32Width = pHifb->var.xres;
+                src.u32Height = pHifb->var.yres;
+                src.enColorFmt = pHifb->tde_fmt;
+                src.bAlphaMax255 = HI_TRUE;
+
+                dst = src;
+                dst.u32PhyAddr = pHifb->fb_phys;
+
+                rect.s32Xpos = x1;
+                rect.s32Ypos = y1;
+                rect.u32Width = (HI_U32)(x2 - x1);
+                rect.u32Height = (HI_U32)(y2 - y1);
+
+                HI_TDE2_WaitAllDone();
+                ioctl(pHifb->fb_fd, FBIOGET_VBLANK_HIFB, NULL);
+                job = HI_TDE2_BeginJob();
+                if (job != HI_ERR_TDE_INVALID_HANDLE) {
+                    HI_TDE2_QuickCopy(job, &src, &rect, &dst, &rect);
+                    HI_TDE2_EndJob(job, HI_FALSE, HI_TRUE, 100);
+                }
+            }
+            DamageEmpty(pHifb->pDamage);
+        }
+    }
 }
 
 static Bool HIFBSaveScreen(ScreenPtr pScreen, int mode)
@@ -1151,6 +1252,16 @@ static Bool HIFBScreenInit(ScreenPtr pScreen, int argc, char **argv)
             if (pHifb->xv_virt)
                 pHifb->xv_size = HIFB_XV_BUF_SIZE;
         }
+        pHifb->shadow_size = pHifb->fix.line_length * pHifb->var.yres;
+        phys_p = HI_MMZ_New(pHifb->shadow_size, 4096, NULL, "hifb_shadow");
+        if (phys_p) {
+            pHifb->shadow_phys = (uint32_t)(uintptr_t)phys_p;
+            pHifb->shadow_virt = HI_MMZ_Map(pHifb->shadow_phys, 0);
+            if (pHifb->shadow_virt) {
+                memcpy(pHifb->shadow_virt, pHifb->fb_virt, pHifb->shadow_size);
+                pHifb->tearfree_active = 1;
+            }
+        }
     }
 
     miClearVisualTypes();
@@ -1159,7 +1270,9 @@ static Bool HIFBScreenInit(ScreenPtr pScreen, int argc, char **argv)
     if (!miSetPixmapDepths())
         return FALSE;
 
-    if (!fbScreenInit(pScreen, pHifb->fb_virt, pScrn->virtualX, pScrn->virtualY,
+    if (!fbScreenInit(pScreen,
+                      pHifb->tearfree_active ? pHifb->shadow_virt : pHifb->fb_virt,
+                      pScrn->virtualX, pScrn->virtualY,
                       pScrn->xDpi, pScrn->yDpi, pScrn->displayWidth,
                       pScrn->bitsPerPixel))
         return FALSE;
@@ -1195,10 +1308,17 @@ static Bool HIFBScreenInit(ScreenPtr pScreen, int argc, char **argv)
     if (!miCreateDefColormap(pScreen))
         return FALSE;
 
+    pHifb->CreateScreenResources = pScreen->CreateScreenResources;
+    pScreen->CreateScreenResources = HIFBCreateScreenResources;
+    pHifb->BlockHandler = pScreen->BlockHandler;
+    pScreen->BlockHandler = HIFBBlockHandler;
     pHifb->CloseScreen = pScreen->CloseScreen;
     pScreen->CloseScreen = HIFBCloseScreen;
     pScreen->SaveScreen = HIFBSaveScreen;
     pScrn->vtSema = TRUE;
+    xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+               "TDE2 TearFree double-buffering + VSync %s\n",
+               pHifb->tearfree_active ? "enabled" : "disabled");
     return TRUE;
 }
 
