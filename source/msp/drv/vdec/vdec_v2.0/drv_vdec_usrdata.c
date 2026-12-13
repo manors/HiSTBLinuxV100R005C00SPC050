@@ -350,6 +350,12 @@ HI_S32 USRDATA_Put(HI_HANDLE hHandle, USRDAT* pstUsrData, HI_UNF_VIDEO_USERDATA_
         return HI_FAILURE;
     }
 
+    if (hHandle >= HI_VDEC_MAX_INSTANCE_NEW ||
+        HI_INVALID_HANDLE == g_stUsrData[hHandle][VdecUserDataType].hBuf)
+    {
+        return HI_FAILURE;
+    }
+
     stBuf.u32Size = sizeof(VDEC_VIDEO_USERDATA_S) + pstUsrData->data_size;
     s32Ret = BUFMNG_GetWriteBuffer(g_stUsrData[hHandle][VdecUserDataType].hBuf, &stBuf);
 
