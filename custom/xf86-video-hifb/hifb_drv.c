@@ -770,19 +770,23 @@ static int HIFBXvPutImage(ScrnInfoPtr pScrn,
     if (!get_pixmap_surface(pHifb, pDstPix, &dst))
         return BadMatch;
 
-    /* Copy YUV into MMZ staging buffer as NV12 (semi-planar) */
+    /* Copy YUV into MMZ staging buffer as NV21 (CrCb, expected by TDE2 MP2_YCbCr420MBP) */
     if (id == FOURCC_NV12) {
         const uint8_t *sy = buf;
         const uint8_t *suv = buf + (size_t)width * (size_t)height;
         uint8_t *dy = pHifb->xv_virt;
         uint8_t *duv = pHifb->xv_virt + y_size;
+        int col;
         for (row = 0; row < height; row++) {
             memcpy(dy, sy, (size_t)width);
             dy += y_stride;
             sy += width;
         }
         for (row = 0; row < height / 2; row++) {
-            memcpy(duv, suv, (size_t)width);
+            for (col = 0; col < width; col += 2) {
+                duv[col]     = suv[col + 1];
+                duv[col + 1] = suv[col];
+            }
             duv += uv_stride;
             suv += width;
         }
@@ -807,8 +811,8 @@ static int HIFBXvPutImage(ScrnInfoPtr pScrn,
         }
         for (row = 0; row < hh; row++) {
             for (col = 0; col < hw; col++) {
-                duv[col * 2]     = su[col];
-                duv[col * 2 + 1] = sv[col];
+                duv[col * 2]     = sv[col];
+                duv[col * 2 + 1] = su[col];
             }
             duv += uv_stride;
             su += hw;
@@ -897,8 +901,8 @@ static void HIFBXvInit(ScreenPtr pScreen)
     adapt->pEncodings = &DummyEncoding;
     adapt->nFormats = sizeof(Formats) / sizeof(Formats[0]);
     adapt->pFormats = Formats;
-    adapt->nPorts = 1;
-    adapt->pPortPrivates = calloc(1, sizeof(DevUnion));
+    adapt->nPorts = 32;
+    adapt->pPortPrivates = calloc(adapt->nPorts, sizeof(DevUnion));
     adapt->nAttributes = 0;
     adapt->pAttributes = NULL;
     adapt->nImages = sizeof(Images) / sizeof(Images[0]);
