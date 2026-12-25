@@ -22,6 +22,8 @@
 #include "xf86.h"
 #include "xf86_OSproc.h"
 #include "xf86Modes.h"
+#include "xf86Crtc.h"
+#include "xf86RandR12.h"
 #include "mipointer.h"
 #include "micmap.h"
 #include "colormapst.h"
@@ -41,6 +43,8 @@
 #include "hi_tde_api.h"
 #include "hi_tde_type.h"
 #include "hi_tde_errcode.h"
+#include "hi_unf_disp.h"
+#include "hi_unf_hdmi.h"
 
 #define HIFB_VERSION       1000
 #define HIFB_NAME          "hifb"
@@ -112,6 +116,12 @@ typedef struct {
     DamagePtr pDamage;
     CreateScreenResourcesProcPtr CreateScreenResources;
     ScreenBlockHandlerProcPtr BlockHandler;
+
+    /* RandR 1.2 / CRTC state */
+    xf86CrtcPtr crtc;
+    xf86OutputPtr output;
+    HI_UNF_EDID_BASE_INFO_S hdmi_cap;
+    int has_hdmi_cap;
 
     CloseScreenProcPtr CloseScreen;
 } HIFBRec, *HIFBPtr;
@@ -995,6 +1005,289 @@ static Bool HIFBProbe(DriverPtr drv, int flags)
     return foundScreen;
 }
 
+/* ------------------------------------------------------------------ */
+/* RandR 1.2 CRTC / Output (HDMI EDID + HI_UNF_DISP + FBIOPUT)        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int w;
+    int h;
+    int refresh;
+    HI_UNF_ENC_FMT_E cea_fmt;
+    HI_UNF_ENC_FMT_E vesa_fmt;
+} HifbModeEntry;
+
+static const HifbModeEntry g_hifb_modes[] = {
+    { 1920, 1080, 60, HI_UNF_ENC_FMT_1080P_60,             HI_UNF_ENC_FMT_VESA_1920X1080_60 },
+    { 1920, 1080, 50, HI_UNF_ENC_FMT_1080P_50,           HI_UNF_ENC_FMT_1080P_50 },
+    { 1680, 1050, 60, HI_UNF_ENC_FMT_VESA_1680X1050_60,  HI_UNF_ENC_FMT_VESA_1680X1050_60 },
+    { 1600,  900, 60, HI_UNF_ENC_FMT_VESA_1600X900_60_RB,HI_UNF_ENC_FMT_VESA_1600X900_60_RB },
+    { 1440,  900, 60, HI_UNF_ENC_FMT_VESA_1440X900_60,   HI_UNF_ENC_FMT_VESA_1440X900_60 },
+    { 1366,  768, 60, HI_UNF_ENC_FMT_VESA_1366X768_60,   HI_UNF_ENC_FMT_VESA_1366X768_60 },
+    { 1360,  768, 60, HI_UNF_ENC_FMT_VESA_1360X768_60,   HI_UNF_ENC_FMT_VESA_1360X768_60 },
+    { 1280, 1024, 60, HI_UNF_ENC_FMT_VESA_1280X1024_60,  HI_UNF_ENC_FMT_VESA_1280X1024_60 },
+    { 1280,  800, 60, HI_UNF_ENC_FMT_VESA_1280X800_60,   HI_UNF_ENC_FMT_VESA_1280X800_60 },
+    { 1280,  720, 60, HI_UNF_ENC_FMT_720P_60,            HI_UNF_ENC_FMT_VESA_1280X720_60 },
+    { 1280,  720, 50, HI_UNF_ENC_FMT_720P_50,            HI_UNF_ENC_FMT_720P_50 },
+    { 1024,  768, 60, HI_UNF_ENC_FMT_VESA_1024X768_60,   HI_UNF_ENC_FMT_VESA_1024X768_60 },
+    {  800,  600, 60, HI_UNF_ENC_FMT_VESA_800X600_60,    HI_UNF_ENC_FMT_VESA_800X600_60 },
+    {  640,  480, 60, HI_UNF_ENC_FMT_861D_640X480_60,    HI_UNF_ENC_FMT_861D_640X480_60 },
+};
+
+static int hifb_query_hdmi_cap(HI_UNF_EDID_BASE_INFO_S *cap)
+{
+    HI_UNF_HDMI_OPEN_PARA_S open_para;
+    HI_S32 ret = HI_FAILURE;
+    int retry;
+
+    if (HI_UNF_HDMI_Init() != HI_SUCCESS)
+        return 0;
+    memset(&open_para, 0, sizeof(open_para));
+    open_para.enDefaultMode = HI_UNF_HDMI_DEFAULT_ACTION_HDMI;
+    if (HI_UNF_HDMI_Open(HI_UNF_HDMI_ID_0, &open_para) == HI_SUCCESS) {
+        for (retry = 0; retry < 5; retry++) {
+            memset(cap, 0, sizeof(*cap));
+            ret = HI_UNF_HDMI_GetSinkCapability(HI_UNF_HDMI_ID_0, cap);
+            if (ret == HI_SUCCESS && (cap->stPerferTiming.u32HACT > 0 || cap->bSupportHdmi))
+                break;
+            usleep(50000);
+        }
+        HI_UNF_HDMI_Close(HI_UNF_HDMI_ID_0);
+    }
+    HI_UNF_HDMI_DeInit();
+    return (ret == HI_SUCCESS) ? 1 : 0;
+}
+
+static HI_UNF_ENC_FMT_E hifb_pick_disp_fmt(int w, int h, int refresh,
+                                          const HI_UNF_EDID_BASE_INFO_S *cap,
+                                          int has_cap)
+{
+    size_t i;
+    for (i = 0; i < sizeof(g_hifb_modes) / sizeof(g_hifb_modes[0]); i++) {
+        int dr = g_hifb_modes[i].refresh - refresh;
+        if (dr < 0) dr = -dr;
+        if (g_hifb_modes[i].w == w && g_hifb_modes[i].h == h &&
+            (dr <= 2 || refresh <= 0)) {
+            if (has_cap && !cap->bSupportFormat[g_hifb_modes[i].cea_fmt] &&
+                cap->bSupportFormat[g_hifb_modes[i].vesa_fmt])
+                return g_hifb_modes[i].vesa_fmt;
+            return g_hifb_modes[i].cea_fmt;
+        }
+    }
+    return HI_UNF_ENC_FMT_720P_60;
+}
+
+static void hifb_crtc_dpms(xf86CrtcPtr crtc, int mode) {}
+static Bool hifb_crtc_lock(xf86CrtcPtr crtc) { return FALSE; }
+static void hifb_crtc_unlock(xf86CrtcPtr crtc) {}
+static Bool hifb_crtc_mode_fixup(xf86CrtcPtr crtc, DisplayModePtr mode,
+                                 DisplayModePtr adjusted_mode)
+{
+    return TRUE;
+}
+static void hifb_crtc_prepare(xf86CrtcPtr crtc) {}
+static void hifb_crtc_commit(xf86CrtcPtr crtc) {}
+
+static void hifb_crtc_mode_set(xf86CrtcPtr crtc, DisplayModePtr mode,
+                               DisplayModePtr adjusted_mode, int x, int y)
+{
+    ScrnInfoPtr pScrn = crtc->scrn;
+    HIFBPtr pHifb = HIFBPTR(pScrn);
+    int w = adjusted_mode->HDisplay;
+    int h = adjusted_mode->VDisplay;
+    int refresh = (int)(xf86ModeVRefresh(adjusted_mode) + 0.5);
+    HI_UNF_ENC_FMT_E target_fmt = hifb_pick_disp_fmt(w, h, refresh, &pHifb->hdmi_cap, pHifb->has_hdmi_cap);
+    struct fb_var_screeninfo vinfo;
+    struct fb_fix_screeninfo finfo;
+    uint32_t bytes_pp = (uint32_t)(pScrn->bitsPerPixel / 8);
+
+    if (pHifb->tde_open)
+        HI_TDE2_WaitAllDone();
+
+    if (HI_UNF_DISP_Init() == HI_SUCCESS) {
+        if (HI_UNF_DISP_Open(HI_UNF_DISPLAY1) == HI_SUCCESS) {
+            HI_UNF_DISP_SetVirtualScreen(HI_UNF_DISPLAY1, (HI_U32)w, (HI_U32)h);
+            HI_UNF_DISP_Close(HI_UNF_DISPLAY1);
+        }
+        HI_UNF_DISP_DeInit();
+    }
+
+    if (ioctl(pHifb->fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
+        if ((int)vinfo.xres != w || (int)vinfo.yres != h ||
+            (int)vinfo.xres_virtual != w || (int)vinfo.yres_virtual != h) {
+            vinfo.xres = (uint32_t)w;
+            vinfo.yres = (uint32_t)h;
+            vinfo.xres_virtual = (uint32_t)w;
+            vinfo.yres_virtual = (uint32_t)h;
+            if (vinfo.bits_per_pixel == 32) {
+                vinfo.red.offset = 16;    vinfo.red.length = 8;    vinfo.red.msb_right = 0;
+                vinfo.green.offset = 8;   vinfo.green.length = 8;  vinfo.green.msb_right = 0;
+                vinfo.blue.offset = 0;    vinfo.blue.length = 8;   vinfo.blue.msb_right = 0;
+                vinfo.transp.offset = 24; vinfo.transp.length = 8; vinfo.transp.msb_right = 0;
+            }
+            vinfo.activate = FB_ACTIVATE_NOW;
+            if (ioctl(pHifb->fb_fd, FBIOPUT_VSCREENINFO, &vinfo) < 0) {
+                xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
+                           "FBIOPUT_VSCREENINFO %dx%d failed: %s\n",
+                           w, h, strerror(errno));
+            }
+        }
+    }
+
+    if (ioctl(pHifb->fb_fd, FBIOGET_FSCREENINFO, &finfo) == 0)
+        pHifb->fix = finfo;
+    if (ioctl(pHifb->fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0)
+        pHifb->var = vinfo;
+    if (pHifb->fix.line_length == 0)
+        pHifb->fix.line_length = (uint32_t)w * bytes_pp;
+    pHifb->fb_phys = (uint32_t)pHifb->fix.smem_start;
+
+    xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+               "RandR mode_set: %dx%d@%dHz fmt=%d stride=%u\n",
+               w, h, refresh, target_fmt, pHifb->fix.line_length);
+}
+
+static void hifb_crtc_gamma_set(xf86CrtcPtr crtc, CARD16 *red,
+                                CARD16 *green, CARD16 *blue, int size) {}
+static void hifb_crtc_destroy(xf86CrtcPtr crtc) {}
+
+static const xf86CrtcFuncsRec hifb_crtc_funcs = {
+    .dpms = hifb_crtc_dpms,
+    .lock = hifb_crtc_lock,
+    .unlock = hifb_crtc_unlock,
+    .mode_fixup = hifb_crtc_mode_fixup,
+    .prepare = hifb_crtc_prepare,
+    .mode_set = hifb_crtc_mode_set,
+    .commit = hifb_crtc_commit,
+    .gamma_set = hifb_crtc_gamma_set,
+    .destroy = hifb_crtc_destroy,
+};
+
+static void hifb_output_dpms(xf86OutputPtr output, int mode) {}
+static void hifb_output_save(xf86OutputPtr output) {}
+static void hifb_output_restore(xf86OutputPtr output) {}
+static int hifb_output_mode_valid(xf86OutputPtr output, DisplayModePtr mode)
+{
+    if (mode->HDisplay > 1920 || mode->VDisplay > 1080)
+        return MODE_VIRTUAL_X;
+    return MODE_OK;
+}
+static Bool hifb_output_mode_fixup(xf86OutputPtr output, DisplayModePtr mode,
+                                   DisplayModePtr adjusted_mode)
+{
+    return TRUE;
+}
+static void hifb_output_prepare(xf86OutputPtr output) {}
+static void hifb_output_commit(xf86OutputPtr output) {}
+static void hifb_output_mode_set(xf86OutputPtr output, DisplayModePtr mode,
+                                 DisplayModePtr adjusted_mode) {}
+static xf86OutputStatus hifb_output_detect(xf86OutputPtr output)
+{
+    return XF86OutputStatusConnected;
+}
+
+static DisplayModePtr hifb_output_get_modes(xf86OutputPtr output)
+{
+    ScrnInfoPtr pScrn = output->scrn;
+    HIFBPtr pHifb = HIFBPTR(pScrn);
+    DisplayModePtr modes = NULL;
+    HI_UNF_EDID_BASE_INFO_S *cap = &pHifb->hdmi_cap;
+    int has_cap = pHifb->has_hdmi_cap;
+    int cur_w = (int)pHifb->var.xres;
+    int cur_h = (int)pHifb->var.yres;
+    int have_cur = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(g_hifb_modes) / sizeof(g_hifb_modes[0]); i++) {
+        int w = g_hifb_modes[i].w;
+        int h = g_hifb_modes[i].h;
+        int hz = g_hifb_modes[i].refresh;
+        DisplayModePtr m;
+
+        if (w > 1920 || h > 1080)
+            continue;
+        if (has_cap &&
+            !cap->bSupportFormat[g_hifb_modes[i].cea_fmt] &&
+            !cap->bSupportFormat[g_hifb_modes[i].vesa_fmt])
+            continue;
+
+        m = xf86CVTMode(w, h, (float)hz, FALSE, FALSE);
+        if (!m)
+            continue;
+        xf86SetModeDefaultName(m);
+        m->type = M_T_DRIVER;
+        if (w == cur_w && h == cur_h && hz == 60) {
+            m->type |= M_T_PREFERRED;
+            have_cur = 1;
+        }
+        modes = xf86ModesAdd(modes, m);
+    }
+
+    if (!have_cur) {
+        DisplayModePtr m = xf86CVTMode(cur_w, cur_h, 60.0f, FALSE, FALSE);
+        if (m) {
+            xf86SetModeDefaultName(m);
+            m->type = M_T_DRIVER | M_T_PREFERRED;
+            modes = xf86ModesAdd(modes, m);
+        }
+    }
+
+    return modes;
+}
+
+static void hifb_output_destroy(xf86OutputPtr output) {}
+
+static const xf86OutputFuncsRec hifb_output_funcs = {
+    .dpms = hifb_output_dpms,
+    .save = hifb_output_save,
+    .restore = hifb_output_restore,
+    .mode_valid = hifb_output_mode_valid,
+    .mode_fixup = hifb_output_mode_fixup,
+    .prepare = hifb_output_prepare,
+    .commit = hifb_output_commit,
+    .mode_set = hifb_output_mode_set,
+    .detect = hifb_output_detect,
+    .get_modes = hifb_output_get_modes,
+    .destroy = hifb_output_destroy,
+};
+
+static Bool hifb_xf86crtc_resize(ScrnInfoPtr pScrn, int width, int height)
+{
+    HIFBPtr pHifb = HIFBPTR(pScrn);
+    ScreenPtr pScreen = xf86ScrnToScreen(pScrn);
+    uint32_t bytes_pp = (uint32_t)(pScrn->bitsPerPixel / 8);
+    uint32_t pitch = (uint32_t)width * bytes_pp;
+
+    if (width > 1920 || height > 1080)
+        return FALSE;
+
+    if (pHifb->tde_open)
+        HI_TDE2_WaitAllDone();
+
+    pScrn->virtualX = width;
+    pScrn->virtualY = height;
+    pScrn->displayWidth = width;
+    pHifb->var.xres = (uint32_t)width;
+    pHifb->var.yres = (uint32_t)height;
+    pHifb->fix.line_length = pitch;
+
+    if (pScreen) {
+        PixmapPtr pRoot = pScreen->GetScreenPixmap(pScreen);
+        if (pRoot) {
+            pScreen->ModifyPixmapHeader(pRoot, width, height, -1, -1, (int)pitch,
+                                        pHifb->tearfree_active ? pHifb->shadow_virt : pHifb->fb_virt);
+        }
+        if (pHifb->pDamage)
+            DamageEmpty(pHifb->pDamage);
+    }
+
+    return TRUE;
+}
+
+static const xf86CrtcConfigFuncsRec hifb_crtc_config_funcs = {
+    .resize = hifb_xf86crtc_resize,
+};
+
 static Bool HIFBPreInit(ScrnInfoPtr pScrn, int flags)
 {
     HIFBPtr pHifb;
@@ -1080,6 +1373,25 @@ static Bool HIFBPreInit(ScrnInfoPtr pScrn, int flags)
 
     pScrn->modes = mode;
     pScrn->currentMode = mode;
+
+    {
+        int max_w = 1920;
+        int max_h = 1080;
+        if (max_w < (int)pHifb->var.xres) max_w = (int)pHifb->var.xres;
+        if (max_h < (int)pHifb->var.yres) max_h = (int)pHifb->var.yres;
+
+        pHifb->has_hdmi_cap = hifb_query_hdmi_cap(&pHifb->hdmi_cap);
+
+        xf86CrtcConfigInit(pScrn, &hifb_crtc_config_funcs);
+        xf86CrtcSetSizeRange(pScrn, 640, 480, max_w, max_h);
+        pHifb->crtc = xf86CrtcCreate(pScrn, &hifb_crtc_funcs);
+        pHifb->output = xf86OutputCreate(pScrn, &hifb_output_funcs, "HDMI-1");
+        if (pHifb->output) {
+            pHifb->output->possible_crtcs = 1;
+            pHifb->output->possible_clones = 0;
+        }
+        xf86InitialConfiguration(pScrn, TRUE);
+    }
 
     xf86LoadSubModule(pScrn, "fb");
     xf86LoadSubModule(pScrn, "exa");
@@ -1255,13 +1567,22 @@ static Bool HIFBScreenInit(ScreenPtr pScreen, int argc, char **argv)
             if (pHifb->xv_virt)
                 pHifb->xv_size = HIFB_XV_BUF_SIZE;
         }
-        pHifb->shadow_size = pHifb->fix.line_length * pHifb->var.yres;
+        pHifb->shadow_size = 1920u * 1080u * 4u;
+        if (pHifb->shadow_size < pHifb->fix.smem_len)
+            pHifb->shadow_size = pHifb->fix.smem_len;
         phys_p = HI_MMZ_New(pHifb->shadow_size, 4096, NULL, "hifb_shadow");
+        if (!phys_p && pHifb->shadow_size > pHifb->fix.smem_len) {
+            pHifb->shadow_size = pHifb->fix.smem_len;
+            phys_p = HI_MMZ_New(pHifb->shadow_size, 4096, NULL, "hifb_shadow");
+        }
         if (phys_p) {
             pHifb->shadow_phys = (uint32_t)(uintptr_t)phys_p;
             pHifb->shadow_virt = HI_MMZ_Map(pHifb->shadow_phys, 0);
             if (pHifb->shadow_virt) {
-                memcpy(pHifb->shadow_virt, pHifb->fb_virt, pHifb->shadow_size);
+                uint32_t init_bytes = pHifb->fix.line_length * pHifb->var.yres;
+                if (init_bytes > pHifb->shadow_size)
+                    init_bytes = pHifb->shadow_size;
+                memcpy(pHifb->shadow_virt, pHifb->fb_virt, init_bytes);
                 pHifb->tearfree_active = 1;
             }
         }
@@ -1307,6 +1628,12 @@ static Bool HIFBScreenInit(ScreenPtr pScreen, int argc, char **argv)
     xf86SetBackingStore(pScreen);
     xf86SetSilkenMouse(pScreen);
     miDCInitialize(pScreen, xf86GetPointerScreenFuncs());
+
+    if (!xf86CrtcScreenInit(pScreen))
+        return FALSE;
+    xf86RandR12SetRotations(pScreen, RR_Rotate_0);
+    if (!xf86SetDesiredModes(pScrn))
+        return FALSE;
 
     if (!miCreateDefColormap(pScreen))
         return FALSE;
