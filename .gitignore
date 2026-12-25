@@ -1,19 +1,40 @@
-# config
-cfg.mak.old
-
-# VS Code Settings
-.vscode/
-
-# out
+# Build outputs & backups
 out/
+backups/
+*.tar.gz
+!third_party/open_source/*.tar.*
+*.cpio
 
-# auto create links
+# Config backups & editor files
+cfg.mak.old
+*.bak
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Kernel & out-of-tree module build artifacts (e.g., rtl8822bs, msp drivers)
+*.o
+*.ko
+*.ko.unsigned
+*.mod.c
+*.mod.o
+*.a
+*.so
+.*.cmd
+*.order
+Module.symvers
+.tmp_versions/
+
+# Auto-created kernel symlinks & build files
 source/kernel/linux-4.4.y/drivers/bluetooth_usb
 source/kernel/linux-4.4.y/drivers/common
 source/kernel/linux-4.4.y/drivers/msp
 source/kernel/linux-4.4.y/drivers/wifi
-
-# auto create files
 source/kernel/linux-4.4.y/scripts/basic/
 source/kernel/linux-4.4.y/scripts/kconfig/
 source/kernel/linux-4.4.y/.config
+source/kernel/linux-4.4.y/.config.old
+source/kernel/linux-4.4.y/include/generated/
+source/kernel/linux-4.4.y/include/config/
