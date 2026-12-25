@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a complete, sanitized Debian 11 (bullseye) armhf rootfs (p7_rootfs.tar.gz)
+# Build a complete Debian 11 (bullseye) armhf rootfs (p7_rootfs.tar.gz)
 # Usage: sudo ./debian/mk-rootfs.sh [output_tar_gz]
 set -eo pipefail
 
@@ -98,7 +98,7 @@ echo "=== [5/6] Building hardware-acceleration userspace inside chroot ==="
 chroot "${ROOTFS_DIR}" /bin/bash -lc "/opt/hisi-custom/build-hwaccel.sh"
 rm -rf "${ROOTFS_DIR}/opt/hisi-custom" "${ROOTFS_DIR}/opt/third_party"
 
-echo "=== [6/6] Applying sanitized overlay, enabling services, and packing rootfs ==="
+echo "=== [6/6] Applying overlay, enabling services, and packing rootfs ==="
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/hi3798-bt-init.sh" \
          "${ROOTFS_DIR}/usr/local/sbin/hi3798-wifi-init.sh"
