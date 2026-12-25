@@ -1,0 +1,169 @@
+name: Build and Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Optional release tag when manually publishing (leave empty for artifact-only build)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-hi3798mv300:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (including i386 runtime for SDK toolchain)
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex cpio unzip rsync kmod \
+            libssl-dev u-boot-tools \
+            libc6:i386 libstdc++6:i386 zlib1g:i386
+
+      - name: Ensure /bin/sh points to bash (required by HiSTBLinux env.sh/Makefile)
+        run: |
+          sudo ln -sf /bin/bash /bin/sh
+
+      - name: Configure and build hiboot, kernel, modules, and MSP libs
+        run: |
+          cp configs/hi3798mv300/hi3798mv3dmw_hi3798mv300_cfg.mak cfg.mak
+          bash -lc '
+            set -eo pipefail
+            source env.sh
+            make prebuilts
+            make hiboot -j$(nproc)
+            make linux -j$(nproc)
+            make common msp -j$(nproc)
+          '
+
+      - name: Cross-compile custom user-space tools
+        run: |
+          bash -lc '
+            set -eo pipefail
+            source env.sh
+            OUT_DIR="out/hi3798mv300/hi3798mv3dmw"
+            mkdir -p "${OUT_DIR}/custom_bin"
+            arm-histbv320-linux-gcc -O2 -Wall \
+              -I"${OUT_DIR}/include" \
+              custom/tools/hi3798-hdmi-mode.c \
+              -L"${OUT_DIR}/lib/share" -lhi_common -lhi_msp -lpthread -ldl -lrt -lm \
+              -Wl,-rpath-link,"${OUT_DIR}/lib/share" -Wl,--allow-shlib-undefined \
+              -o "${OUT_DIR}/custom_bin/hi3798-hdmi-mode"
+            arm-histbv320-linux-gcc -O2 -Wall \
+              -I"${OUT_DIR}/include" -I"source/msp/api/include" -I"source/msp/drv/include" \
+              custom/vdec_test/vdec_test.c \
+              -L"${OUT_DIR}/lib/share" -lhi_common -lhi_msp -lpthread -ldl -lrt -lm \
+              -Wl,-rpath-link,"${OUT_DIR}/lib/share" -Wl,--allow-shlib-undefined \
+              -o "${OUT_DIR}/custom_bin/vdec_test"
+          '
+
+      - name: Package binary release tarball and checksums
+        run: |
+          OUT_DIR="out/hi3798mv300/hi3798mv3dmw"
+          VER="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag_name }}" ]; then
+            VER="${{ inputs.tag_name }}"
+          fi
+          STAGE="release_stage/hi3798mv300-armhf-kernel-bsp-${VER}"
+          mkdir -p "${STAGE}/boot" "${STAGE}/kernel/kmod" "${STAGE}/lib" "${STAGE}/bin"
+
+          # Bootloader (fastboot)
+          find "${OUT_DIR}" -maxdepth 5 -name "fastboot-burn.bin" -exec cp -v {} "${STAGE}/boot/" \;
+          # Kernel & modules
+          cp -v "${OUT_DIR}/image/emmc_image/hi_kernel.bin" "${STAGE}/kernel/"
+          cp -v "${OUT_DIR}/kmod/"*.ko "${STAGE}/kernel/kmod/"
+          # MSP shared libraries & custom tools
+          cp -av "${OUT_DIR}/lib/share/"*.so* "${STAGE}/lib/" || true
+          cp -v "${OUT_DIR}/custom_bin/"* "${STAGE}/bin/"
+          # Custom user-space source patches (Xorg/FFmpeg/FreeRDP)
+          cp -r custom "${STAGE}/custom"
+
+          mkdir -p dist
+          TAR_NAME="hi3798mv300-armhf-kernel-bsp-${VER}.tar.gz"
+          tar -C release_stage -czf "dist/${TAR_NAME}" "hi3798mv300-armhf-kernel-bsp-${VER}"
+          (cd dist && sha256sum "${TAR_NAME}" > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi3798mv300-armhf-kernel-bsp
+          path: dist/*
+
+      - name: Upload SDK out directory for Debian rootfs job
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-out-for-rootfs
+          path: |
+            out/hi3798mv300/hi3798mv3dmw/kmod/
+            out/hi3798mv300/hi3798mv3dmw/lib/share/
+            out/hi3798mv300/hi3798mv3dmw/include/
+            out/hi3798mv300/hi3798mv3dmw/custom_bin/
+          retention-days: 1
+
+  build-debian-rootfs:
+    needs: build-hi3798mv300
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download SDK out directory
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-out-for-rootfs
+          path: out/hi3798mv300/hi3798mv3dmw
+
+      - name: Download kernel/boot release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: hi3798mv300-armhf-kernel-bsp
+          path: dist
+
+      - name: Install debootstrap and QEMU armhf user-mode emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support
+
+      - name: Build Debian 11 (bullseye) armhf rootfs with hardware acceleration
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [ -n "${{ inputs.tag_name }}" ]; then
+            VER="${{ inputs.tag_name }}"
+          fi
+          chmod +x debian/mk-rootfs.sh debian/build-hwaccel.sh \
+                   debian/overlay/usr/local/sbin/hi3798-bt-init.sh \
+                   debian/overlay/usr/local/sbin/hi3798-wifi-init.sh \
+                   out/hi3798mv300/hi3798mv3dmw/custom_bin/*
+          sudo ./debian/mk-rootfs.sh "dist/hi3798mv300-armhf-debian11-rootfs-${VER}.tar.gz"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload full Debian 11 rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi3798mv300-armhf-debian11-rootfs
+          path: dist/*
+
+      - name: Create GitHub Release (on tag push or manual tag_name)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "Hi3798MV300 Debian 11 (armhf) ${{ inputs.tag_name || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
