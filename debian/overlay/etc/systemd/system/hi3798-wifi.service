@@ -1,0 +1,11 @@
+[Unit]
+Description=Hi3798MV300 RTL8822BS WiFi Init
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hi3798-wifi-init.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

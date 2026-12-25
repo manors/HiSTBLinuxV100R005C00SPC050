@@ -1,0 +1,14 @@
+[Unit]
+Description=Hi3798MV300 LXDE Thin Client X11 Session
+After=hi3798-display.service systemd-user-sessions.service
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+ExecStart=/usr/bin/xinit /root/.xinitrc -- /usr/bin/Xorg :0 vt2 -nolisten tcp
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

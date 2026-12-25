@@ -1,0 +1,14 @@
+[Unit]
+Description=Hi3798MV300 HDMI Display and Framebuffer Init
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe -a hi_pdm hi_pq hi_tde hi_hdmi hi_vou hi_fb
+ExecStartPost=/usr/local/sbin/hi3798-hdmi-mode
+
+[Install]
+WantedBy=multi-user.target

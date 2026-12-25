@@ -1,0 +1,13 @@
+[Unit]
+Description=Hi3798MV300 RTL8822BS Bluetooth Attach
+After=hi3798-wifi.service
+Before=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/hi3798-bt-init.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
