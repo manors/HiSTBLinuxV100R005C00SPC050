@@ -87,6 +87,49 @@ This document summarizes the verified hardware capabilities, driver mechanisms, 
 
 ---
 
+### 3. Hardware Decode / Encode Exploration & Porting Guide (`Hi3798MV300H` / Similar Boards)
+
+#### 3.1 MMZ & Framebuffer VRAM Evolution
+- **Bootargs `mmz` history**:
+  - Stock vendor firmware originally allocated `mmz=ddr,0,0,256M`.
+  - Early bring-up shrunk it to `mmz=ddr,0,0,32M` to maximize Linux RAM (note: [`hi3798mv200.dts`](../source/kernel/linux-4.4.y/arch/arm64/boot/dts/hisilicon/hi3798mv200.dts#L58) still retains `32M`, overridden by `p2(bootargs)`).
+  - For 4K HDMI / TDE2 EXA headroom, **`p2(bootargs)` was expanded to `mmz=ddr,0,0,64M`**.
+- **Framebuffer VRAM (`hi_fb`)**:
+  - [`debian/overlay/etc/modprobe.d/hi_fb.conf`](../debian/overlay/etc/modprobe.d/hi_fb.conf) sets `options hi_fb video="hifb:vram0_size:17000"` (~`16.6 MB`), which is required for `1920x1080` `32bpp ARGB8888` double-buffering (`1920 * 1080 * 4 * 2 ≈ 16.59 MB`). Without it, `hi3798-hdmi-mode` may fall back to `16bpp` or fail under `32bpp` GFX loads.
+- **SMMU separation**: Large video decode/encode frame stores and the `hifb_shadow` offscreen buffer use **SMMU** (`4094 MB` virtual space from normal Linux RAM), not the `64 MB` contiguous DDR MMZ pool.
+
+#### 3.2 Hardware Decode (`HI_MPI_VDEC`) — [`hisi_vdec.c`](../custom/ffmpeg-hisi/hisi_vdec.c)
+- **Call Sequence**:
+  1. `HI_SYS_Init()` -> `HI_MPI_VDEC_Init()`.
+  2. `HI_MPI_VDEC_AllocChan(&hVdec, &openOpt)` with `CAP_LEVEL_4096x2160` (>1080p) or `CAP_LEVEL_FULLHD`.
+  3. `HI_MPI_VDEC_SetChanAttr`: `HI_UNF_VCODEC_TYPE_H264` or `HI_UNF_VCODEC_TYPE_HEVC`, `u32ErrCover = 100`, `u32Priority = 15`.
+  4. `HI_MPI_VDEC_ChanBufferInit(hVdec, 4 * 1024 * 1024, HI_INVALID_HANDLE)`.
+  5. `HI_MPI_VDEC_CreatePort` -> `SetPortType(VDEC_PORT_TYPE_MASTER)` -> `SetPortAttr(eFormat = HI_DRV_PIX_FMT_NV12)` -> `EnablePort`.
+  6. Enable `HI_MPI_VDEC_SetLowDelay` when `AV_CODEC_FLAG_LOW_DELAY` is set -> `HI_MPI_VDEC_ChanStart`.
+- **Implementation Notes**: Feed ES data in `<= 256 KB` chunks via `ChanGetBuffer`/`ChanPutBuffer`; inject Annex-B `extradata` on init if present. Single-stream 1080p decode benchmark: **`114.6 fps`**.
+
+#### 3.3 Hardware Encode (`HI_UNF_VENC` / `venc_v2.0`) — [`hisi_venc.c`](../custom/ffmpeg-hisi/hisi_venc.c)
+- **Hardware Limits**: **H.264 and JPEG only** (no HEVC hardware encode); max input **`1920x1088` (`VEDU_CAP_LEVEL_1080P`)**. 1080p full-HW transcode measured at **`35 fps` (`1.70x` real-time)**.
+- **Call Sequence**:
+  1. `HI_SYS_Init()` -> `HI_UNF_VENC_Init()` -> `HI_UNF_VENC_GetDefaultAttr`.
+  2. Configure `HI_UNF_VCODEC_TYPE_H264`, cap level (`D1`/`720P`/`FULLHD`), profile (`BASELINE`/`MAIN`/`HIGH`), `u32StrmBufSize = max(w*h*2, 1 MB)`, `u32TargetBitRate`, `u32Gop`, `u32MinQp`/`u32MaxQp`, `bQuickEncode` -> `HI_UNF_VENC_Create`.
+  3. Allocate `4` cached MMZ input buffers (`HI_MMZ_New` + `HI_MMZ_Map(phys, 1)`); cycle them via `QueueFrame` / `DequeueFrame` with a 16-entry PTS FIFO.
+- **Tuning**: Embedded VEDU favors real-time low power; give ~`20–40%` higher bitrate than `libx264` for comparable quality (1080p ≥ 5 Mbps, 720p ≥ 3 Mbps).
+
+#### 3.4 Integration Notes (`mpv`, `FreeRDP`, Linker Quirks)
+- **`mpv`**: `/etc/mpv/mpv.conf` defaults to `vo=xv`, `vd=lavc:h264_hisi,lavc:hevc_hisi,`, `ao=alsa`.
+- **`FreeRDP` (`h264_ffmpeg.c`)**: Calls `avcodec_find_decoder_by_name("h264_hisi")` + `AV_CODEC_FLAG_LOW_DELAY`. For daily desktop/text work, **`GFX RFX (32 bpp)`** is smoother and sharper than `AVC420` because RFX updates dirty tiles directly in `32bpp` (matching `fb0` `ARGB8888` via TDE2 EXA with zero CPU `YUV->RGB` conversion). Use `AVC420` mainly for full-screen video inside RDP.
+- **Linker Flag**: `libhi_msp.so` / `libhi_common.so` omit indirect `DT_NEEDED` libraries (`-lpthread -ldl -lrt -lm`, internal `jpeg_*` symbols). Always link with `-Wl,--allow-shlib-undefined` (including FreeRDP `CMAKE_EXE_LINKER_FLAGS` / `CMAKE_SHARED_LINKER_FLAGS`).
+
+#### 3.5 Porting Checklist for `Hi3798MV300H` & Similar SoCs
+1. **Keep stock `p1(boot)` (`fastboot`)**: Do not overwrite MV300H `p1` with MV300 `fastboot-burn.bin` (register/power-domain revisions may differ). Capture full TTL boot log, check CA/Secure Boot status, and back up all stock partitions first.
+2. **Test kernel in RAM (`bootm`)**: Boot `hi_kernel.bin` in RAM from `fastboot#` (`loady` / `tftp` / `fatload usb 0`) before flashing `p6`. Verify `/dev/hi_vdec`, `/dev/hi_venc`, `/dev/hi_tde`, and `/dev/fb0`.
+3. **Check `MMZ` & `vram0_size`**: Ensure `bootargs` has `mmz=ddr,0,0,64M`, `/etc/modprobe.d/hi_fb.conf` sets `vram0_size:17000`, and `fbset -i` reports `32bpp`.
+4. **Adapt Wi-Fi/BT**: Check `lsmod` / `dmesg` for the board's wireless chip (e.g. `MT7668` boards can pull `source/component/wifi/drv/sdio_mt7668bs/` from upstream `HiSTBLinuxV100R005C00SPC060` and enable `CONFIG_WIRELESS_EXT`/`CONFIG_WEXT_PRIV`).
+5. **Reuse `armhf` Debian 11 rootfs**: Once the kernel and `/dev/hi_*` nodes are working, the `hi3798mv300-armhf-debian11-rootfs` tarball (LXDE, `hifb_drv.so`, `ffmpeg-hisi`, `freerdp-hisi`, `mpv`) can be reused directly.
+
+---
+
 <a name="中文说明"></a>
 ## 中文说明
 
@@ -169,3 +212,46 @@ This document summarizes the verified hardware capabilities, driver mechanisms, 
   1. `fastboot#` 未损坏时：TTL（`115200 8N1`）下使用 `loady <addr>`（YMODEM）配合 `mmc write` / `bootm` 即可恢复内核与系统。
   2. `p1(boot)` 彻底损坏或 eMMC 全空时：在未熔断 OTP 安全启动（`advca`）锁的主板上，片内 BootROM 可直接通过 UART0 握手（`HiTool` 串口模式或 `HiPro-serial.exe`）将 `fastboot-burn.bin` 加载进 DDR 启动并重建全部分区。
   - **CA / 高安固件不适用警告**：若主板已在 OTP 中熔断开启 **ADVCA / 安全启动**（`CONFIG_BOOTROM_CA_SUPPORT` / `CONFIG_SUPPORT_CA`），BootROM 与 Fastboot 会强制校验签名并拒绝所有未签名镜像（包括未签名的 `fastboot-burn.bin` 与 `hi_kernel.bin`），本方案及 TTL 救砖均**不适用**。刷机前请先检查串口启动日志是否包含 `ADVCA` / `CONAX` / `NAGRA` / `VERIMATRIX` / `TEE` 等校验提示。
+
+---
+
+### 3. 硬解 / 硬编探索记录与跨板移植指南（`Hi3798MV300H` 及类似板卡）
+
+#### 3.1 显存与 MMZ 参数演变确认
+- **`bootargs` 的 `mmz` 演变**：
+  - 原厂固件最初预留了 `mmz=ddr,0,0,256M`。
+  - 早期精简适配时为腾出更多 Linux 可用内存缩减至 `mmz=ddr,0,0,32M`（注：仓库内 [`hi3798mv200.dts`](../source/kernel/linux-4.4.y/arch/arm64/boot/dts/hisilicon/hi3798mv200.dts#L58) 仍保留 `32M`，实际启动由 `p2(bootargs)` 覆盖）。
+  - 适配 4K HDMI 与 TDE2 EXA 时，已将板端 **`p2(bootargs)` 扩充至 `mmz=ddr,0,0,64M`**。
+- **帧缓冲显存 `vram0_size`**：
+  - [`debian/overlay/etc/modprobe.d/hi_fb.conf`](../debian/overlay/etc/modprobe.d/hi_fb.conf) 显式配置了 `options hi_fb video="hifb:vram0_size:17000"`（约 `16.6 MB`），刚好满足 `1920x1080` `32bpp ARGB8888` 双缓冲需求（`1920 * 1080 * 4 * 2 ≈ 16.59 MB`）。若缺失该配置，`hi3798-hdmi-mode` 可能回退至 `16bpp` 或在 `32bpp` GFX 场景下黑屏。
+- **SMMU 独立分配**：VDEC/VENC 的大块码流/参考帧缓冲及 `hifb_shadow` 离屏缓冲均走 **SMMU**（`4094 MB` 虚拟空间，按需从普通内存分配），不占用 `64 MB` 连续 DDR MMZ。
+
+#### 3.2 硬解实现记录（`HI_MPI_VDEC`）— [`hisi_vdec.c`](../custom/ffmpeg-hisi/hisi_vdec.c)
+- **核心调用链**：
+  1. `HI_SYS_Init()` -> `HI_MPI_VDEC_Init()`。
+  2. `HI_MPI_VDEC_AllocChan(&hVdec, &openOpt)`（超过 1080p 使用 `CAP_LEVEL_4096x2160`，否则 `CAP_LEVEL_FULLHD`）。
+  3. `HI_MPI_VDEC_SetChanAttr`：设置 `HI_UNF_VCODEC_TYPE_H264` 或 `HI_UNF_VCODEC_TYPE_HEVC`，`u32ErrCover = 100`，`u32Priority = 15`。
+  4. `HI_MPI_VDEC_ChanBufferInit(hVdec, 4 * 1024 * 1024, HI_INVALID_HANDLE)`。
+  5. `HI_MPI_VDEC_CreatePort` -> `SetPortType(VDEC_PORT_TYPE_MASTER)` -> `SetPortAttr(eFormat = HI_DRV_PIX_FMT_NV12)` -> `EnablePort`。
+  6. 若设置了 `AV_CODEC_FLAG_LOW_DELAY` 则调用 `HI_MPI_VDEC_SetLowDelay`，最后 `HI_MPI_VDEC_ChanStart`。
+- **关键细节**：码流按最大 `256 KB` 分片通过 `ChanGetBuffer`/`ChanPutBuffer` 喂入；初始化时若存在 Annex-B `extradata` 需先注入。1080p 单路实测解码吞吐 **`114.6 fps`**。
+
+#### 3.3 硬编实现记录（`HI_UNF_VENC` / `venc_v2.0`）— [`hisi_venc.c`](../custom/ffmpeg-hisi/hisi_venc.c)
+- **硬件规格限制**：**仅支持 H.264 与 JPEG 硬编**（不支持 HEVC 硬编）；最大分辨率 **`1920x1088`（`VEDU_CAP_LEVEL_1080P`）**。1080p 全硬件转码实测 **`35 fps`（`1.70x` 实时）**。
+- **核心调用链**：
+  1. `HI_SYS_Init()` -> `HI_UNF_VENC_Init()` -> `HI_UNF_VENC_GetDefaultAttr`。
+  2. 配置 `HI_UNF_VCODEC_TYPE_H264`、档位（`D1`/`720P`/`FULLHD`）、Profile（`BASELINE`/`MAIN`/`HIGH`）、`u32StrmBufSize = max(w*h*2, 1 MB)`、`u32TargetBitRate`、`u32Gop`、`u32MinQp`/`u32MaxQp`、`bQuickEncode`，调用 `HI_UNF_VENC_Create`。
+  3. 申请 `4` 块带缓存 MMZ 输入缓冲（`HI_MMZ_New` + `HI_MMZ_Map(phys, 1)`），配合 `QueueFrame` / `DequeueFrame` 循环复用及 16 项 PTS FIFO。
+- **码率建议**：嵌入式 VEDU 主打实时低功耗，同主观画质下建议比 `libx264` 多给约 `20%~40%` 码率（1080p ≥ 5 Mbps、720p ≥ 3 Mbps）。
+
+#### 3.4 用户态整合要点（`mpv` / `FreeRDP` / 链接参数）
+- **`mpv`**：`/etc/mpv/mpv.conf` 默认 `vo=xv`、`vd=lavc:h264_hisi,lavc:hevc_hisi,`、`ao=alsa`。
+- **`FreeRDP`（`h264_ffmpeg.c`）**：优先查找 `h264_hisi` 并启用 `AV_CODEC_FLAG_LOW_DELAY`。日常桌面/文字场景推荐 **`GFX RFX (32 bpp)`**（脏矩形局部更新、与 `fb0` `ARGB8888` 格式一致、零 CPU `YUV->RGB` 转换并直接命中 TDE2 2D 加速）；仅在远程桌面内全屏播放高动态视频时再考虑 `AVC420`。
+- **链接坑点**：`libhi_msp.so` / `libhi_common.so` 未在 `DT_NEEDED` 中声明间接依赖（`-lpthread -ldl -lrt -lm` 与内部 `jpeg_*` 符号），编译链接上层程序（含 FreeRDP `CMAKE_EXE_LINKER_FLAGS` / `CMAKE_SHARED_LINKER_FLAGS`）时必须带 `-Wl,--allow-shlib-undefined`。
+
+#### 3.5 移植到 `Hi3798MV300H` 及类似板卡的检查清单
+1. **保留原厂 `p1(boot)`（`fastboot`）**：不同芯片修订的电源/总线寄存器可能不同，切勿直接用 MV300 的 `fastboot-burn.bin` 覆盖 MV300H 的 `p1`。先接 TTL 查看启动日志、确认是否高安（CA）并全量备份原机分区。
+2. **内存试跑内核（`bootm`）**：在 `fastboot#` 下通过 `loady`/`tftp`/`fatload usb 0` 将 `hi_kernel.bin` 加载至内存试跑，确认 `/dev/hi_vdec`、`/dev/hi_venc`、`/dev/hi_tde`、`/dev/fb0` 正常创建后再刷入 `p6`。
+3. **确认显存参数**：检查 `bootargs` 是否为 `mmz=ddr,0,0,64M`，`/etc/modprobe.d/hi_fb.conf` 是否配置 `vram0_size:17000`，以及 `fbset -i` 是否为 `32bpp`。
+4. **按需适配无线/蓝牙驱动**：用 `lsmod`/`dmesg` 确认新板卡无线模组（例如 `MT7668` 可从上游 `HiSTBLinuxV100R005C00SPC060` 移植 `source/component/wifi/drv/sdio_mt7668bs/` 并开启 `CONFIG_WIRELESS_EXT`/`CONFIG_WEXT_PRIV`）。
+5. **复用 `armhf` Debian 11 根文件系统**：内核与 `/dev/hi_*` 节点就绪后，可直接复用 `hi3798mv300-armhf-debian11-rootfs`（含 LXDE、`hifb_drv.so`、`ffmpeg-hisi`、`freerdp-hisi`、`mpv`）。

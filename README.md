@@ -76,14 +76,14 @@ For deep hardware specs and engineering findings, see [docs/HARDWARE_ANALYSIS.md
 | `custom/ffmpeg-hisi/` | `hisi_vdec.c` (`h264_hisi`, `hevc_hisi`), `hisi_venc.c` (`h264_hisi`), `avcodec_bench.c`. | Placed into FFmpeg `4.3.7` `libavcodec/`, registered in `allcodecs.c` & `Makefile`, built with `-I/usr/local/include/hisi` and `-lhi_common -lhi_msp`. |
 | `custom/freerdp-hisi/` | `h264_ffmpeg.c` replacement for FreeRDP `2.3.0` (`libfreerdp/codec/h264_ffmpeg.c`) enabling `h264_hisi` + `AV_CODEC_FLAG_LOW_DELAY`. | Built from `third_party/open_source/freerdp-2.3.0.tar.gz` with `-DWITH_FFMPEG=ON -DWITH_ALSA=ON -DWITH_PULSE=OFF -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined"`. |
 | `custom/rtk_hciattach/` | Realtek `rtk_h5` UART Bluetooth initialization utility for `RTL8822BS`. | `make -C custom/rtk_hciattach` -> `/usr/local/sbin/rtk_hciattach`. |
-| `custom/tools/` | `hi3798-hdmi-mode.c`: queries HDMI EDID at boot, selects `4K@60/30` or `1080p`/`720p`, caps `fb0` at `1920x1080` (`32bpp` `ARGB8888`). | Linked against `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm` -> `/usr/local/sbin/hi3798-hdmi-mode`. |
+| `custom/tools/` | `hi3798-hdmi-mode.c`: queries HDMI EDID at boot, selects `4K@60/30` or `1080p`/`720p`, caps `fb0` at `1920x1080` (`32bpp` `ARGB8888`). `hi3798-led-netmon.c`: GPIO LED status & network activity indicator. | Linked against `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm` (`hi3798-hdmi-mode` -> `/usr/local/sbin/`); `hi3798-led-netmon` -> `/usr/local/bin/`. |
 | `custom/vdec_test/` | `vdec_test.c`: minimal standalone `HI_MPI_VDEC` decoder test without FFmpeg. | Linked against `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm`. |
 
 #### `debian/` Runtime Services & Desktop Integration
 - **Systemd Services**:
   - `hi3798-display.service` + `hi3798-x11.service`: Initializes HDMI/FB display (`hi_fb` `vram0_size:17000`, `1080p`/`4K` auto-adaptation) and starts LXDE X11.
-  - `hi3798-cpufreq.service` & `hi3798-zram.service`: Enables `ondemand` CPUFreq governor and 400 MB `lz4` `zram` swap.
-  - `hi3798-wifi.service` & `hi3798-bt.service`: Initializes `RTL8822BS` SDIO Wi-Fi (`gpio35`) and UART Bluetooth (`rtk_hciattach` `rtk_h5` using `/lib/firmware/rtlbt/rtl8822b_fw` & `rtl8822b_config`).
+  - `hi3798-cpufreq.service` & `hi3798-zram.service`: Enables `ondemand` CPUFreq governor and 400 MB `lz4` `zram` swap (`vm.swappiness=100`).
+  - `hi3798-wifi.service`, `hi3798-bt.service` & `hi3798-led.service`: Initializes `RTL8822BS` SDIO Wi-Fi (`gpio35`), UART Bluetooth (`rtk_hciattach` `rtk_h5` using `/lib/firmware/rtlbt/rtl8822b_fw` & `rtl8822b_config`), and LED status/network activity monitor (`hi3798-led-netmon`).
 - **Desktop, Media & RDP Stack**:
   - **LXDE**: Replaces Openbox + `tint2` + `pasystray` (`volumealsa` saves ~55 MB RAM; clearing `polkit/command=` in `desktop.conf` removes the `lxpolkit` `"No session for pid ..."` popup).
   - **Onboard**: `at-spi2-core`, `libatk-adaptor`, and `python3-pyatspi` (`org.a11y.Bus`) enable auto-show on text entry focus.
@@ -238,14 +238,14 @@ Release assets provide two tarballs:
 | `custom/ffmpeg-hisi/` | `hisi_vdec.c`（`h264_hisi`/`hevc_hisi` 硬解）、`hisi_venc.c`（`h264_hisi` 硬编）、`avcodec_bench.c`。 | 放入 FFmpeg `4.3.7` `libavcodec/` 并在 `allcodecs.c`/`Makefile` 注册后，携 `-I/usr/local/include/hisi` 与 `-lhi_common -lhi_msp` 编译安装至 `/usr/local`。 |
 | `custom/freerdp-hisi/` | 替换 FreeRDP `2.3.0` 的 `libfreerdp/codec/h264_ffmpeg.c`，启用 `h264_hisi` + `AV_CODEC_FLAG_LOW_DELAY`。 | 基于 `third_party/open_source/freerdp-2.3.0.tar.gz` 以 `-DWITH_FFMPEG=ON -DWITH_ALSA=ON -DWITH_PULSE=OFF -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined"` 编译安装至 `/usr/local`。 |
 | `custom/rtk_hciattach/` | `RTL8822BS` 串口蓝牙（`rtk_h5`）初始化工具。 | `make -C custom/rtk_hciattach` -> `/usr/local/sbin/rtk_hciattach`。 |
-| `custom/tools/` | `hi3798-hdmi-mode.c`：开机查询 HDMI EDID（最高 `4K@60/30`），限制 `fb0` <= `1920x1080` 并优先 `32bpp` `ARGB8888`。 | 链接 `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm` -> `/usr/local/sbin/hi3798-hdmi-mode`。 |
+| `custom/tools/` | `hi3798-hdmi-mode.c`：开机查询 HDMI EDID（最高 `4K@60/30`），限制 `fb0` <= `1920x1080` 并优先 `32bpp` `ARGB8888`；`hi3798-led-netmon.c`：GPIO 状态与网络流量指示灯守护程序。 | `hi3798-hdmi-mode` 链接 `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm` -> `/usr/local/sbin/`；`hi3798-led-netmon` -> `/usr/local/bin/`。 |
 | `custom/vdec_test/` | `vdec_test.c`：不依赖 FFmpeg 的独立 `HI_MPI_VDEC` 解码验证程序。 | 链接 `-lhi_common -lhi_msp -lpthread -ldl -lrt -lm`。 |
 
 #### `debian/` 运行时服务与桌面环境集成
 - **Systemd 服务**：
   - `hi3798-display.service` + `hi3798-x11.service`：初始化显示（`hi_fb` `vram0_size:17000`、支持 `1080p`/`4K` 自适配）并拉起 LXDE X11 桌面。
-  - `hi3798-cpufreq.service` & `hi3798-zram.service`：开机设置 `ondemand` 调频与 400 MB `lz4` `zram` 交换空间。
-  - `hi3798-wifi.service` & `hi3798-bt.service`：初始化 `RTL8822BS` SDIO Wi-Fi（`gpio35`）与 UART 蓝牙（`rtk_hciattach` `rtk_h5`，加载 `/lib/firmware/rtlbt/rtl8822b_fw` 与 `rtl8822b_config`）。
+  - `hi3798-cpufreq.service` & `hi3798-zram.service`：开机设置 `ondemand` 调频与 400 MB `lz4` `zram` 交换空间（`vm.swappiness=100`）。
+  - `hi3798-wifi.service`、`hi3798-bt.service` & `hi3798-led.service`：初始化 `RTL8822BS` SDIO Wi-Fi（`gpio35`）、UART 蓝牙（`rtk_hciattach` `rtk_h5`，加载 `/lib/firmware/rtlbt/rtl8822b_fw` 与 `rtl8822b_config`）以及 LED 网络指示灯（`hi3798-led-netmon`）。
 - **桌面、多媒体与 RDP**：
   - **LXDE**：替换早期 Openbox + `tint2` + `pasystray`（`volumealsa` 省约 55 MB 内存；`desktop.conf` 清空 `polkit/command=` 消除 `lxpolkit` 报错弹窗）。
   - **Onboard 软键盘**：`at-spi2-core` + `libatk-adaptor` + `python3-pyatspi`（`org.a11y.Bus`）支持输入框聚焦自动弹出。
