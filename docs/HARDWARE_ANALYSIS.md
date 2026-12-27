@@ -128,6 +128,12 @@ This document summarizes the verified hardware capabilities, driver mechanisms, 
 4. **Adapt Wi-Fi/BT**: Check `lsmod` / `dmesg` for the board's wireless chip (e.g. `MT7668` boards can pull `source/component/wifi/drv/sdio_mt7668bs/` from upstream `HiSTBLinuxV100R005C00SPC060` and enable `CONFIG_WIRELESS_EXT`/`CONFIG_WEXT_PRIV`).
 5. **Reuse `armhf` Debian 11 rootfs**: Once the kernel and `/dev/hi_*` nodes are working, the `hi3798mv300-armhf-debian11-rootfs` tarball (LXDE, `hifb_drv.so`, `ffmpeg-hisi`, `freerdp-hisi`, `mpv`) can be reused directly.
 
+
+#### 3.6 `Hi3798MV300H` / `Hi3798MV310` (chipid `0x0037980300`) Board Notes
+Some STBs sold as "Hi3798MV300H" (e.g. Skyworth M301H, board `the06`) actually report chipid `0x0037980300` (`_HI3798MV310`), not `_HI3798MV300` (`0x0037980210`). On such boards:
+- **VDEC / VFMW does not work with the SPC050 stack**: the in-tree `hi_vfmw.ko` (vfmw_v5.0 `product/Hi3798MV200`, VDH HAL V5R2C1 + HiSCDV300) fails on this silicon: `vdec_test` logs `SCD[0] ResetSCD ERROR!!!`, `VDMHAL_V5R2C1_GlbResetX VdhId 0 failed!` and an SMMU read error whose address equals the ScdMsg buffer address `<< 2` (the MV310 SCD is word-addressed; the vendor 3.18 `hi3798mv310` kernel shipped `HiVDHFMWV500R001-98MV310-TAG01` with VDH V5R6C1 + SCDV300C01). Making the down-message / up-message / list addresses word addresses stops the SMMU fault but the SCD stays `BUSY` and decodes 0 frames.
+- **Ethernet (`hieth`) needs the MV310 driver**: the in-tree SPC050 `hieth` driver does not know `_HI3798MV310` (its internal-FEPHY reset falls into the wrong LDO branch) and the in-tree `hisilicon` PHY driver has no entry for the MV310 internal FEPHY (`s28v113`, PHY ID `0x20669903`), so `eth0` never appears (`hieth: connect to port[0] PHY failed!`). [`custom/hieth-mv310`](../custom/hieth-mv310/README.md) packages the MV310 SDK `hi_eth` driver as an out-of-tree module (`hi_eth_mv310.ko`); loading it attaches PHY 2 (`HiSilicon Festa s28v113`) and creates `eth0`.
+
 ---
 
 <a name="中文说明"></a>
@@ -255,3 +261,8 @@ This document summarizes the verified hardware capabilities, driver mechanisms, 
 3. **确认显存参数**：检查 `bootargs` 是否为 `mmz=ddr,0,0,64M`，`/etc/modprobe.d/hi_fb.conf` 是否配置 `vram0_size:17000`，以及 `fbset -i` 是否为 `32bpp`。
 4. **按需适配无线/蓝牙驱动**：用 `lsmod`/`dmesg` 确认新板卡无线模组（例如 `MT7668` 可从上游 `HiSTBLinuxV100R005C00SPC060` 移植 `source/component/wifi/drv/sdio_mt7668bs/` 并开启 `CONFIG_WIRELESS_EXT`/`CONFIG_WEXT_PRIV`）。
 5. **复用 `armhf` Debian 11 根文件系统**：内核与 `/dev/hi_*` 节点就绪后，可直接复用 `hi3798mv300-armhf-debian11-rootfs`（含 LXDE、`hifb_drv.so`、`ffmpeg-hisi`、`freerdp-hisi`、`mpv`）。
+
+#### 3.6 `Hi3798MV300H` / `Hi3798MV310`（chipid `0x0037980300`）板卡补充
+部分标称 “Hi3798MV300H” 的盒子（如创维 M301H，板名 `the06`）实际 chipid 为 `0x0037980300`（`_HI3798MV310`），不是 `_HI3798MV300`（`0x0037980210`）。在这类板卡上：
+- **硬解不能直接用 SPC050 的 vfmw**：仓库内建的 `hi_vfmw.ko`（vfmw_v5.0 `product/Hi3798MV200`，VDH HAL V5R2C1 + HiSCDV300）在这颗芯片上实测失败：`vdec_test` 报 `SCD[0] ResetSCD ERROR!!!`、`VDMHAL_V5R2C1_GlbResetX VdhId 0 failed!`，SMMU 读错误地址恰为 SCD 下行消息缓冲地址 ×4（MV310 的 SCD 寄存器为字地址；原厂 3.18 `hi3798mv310` 内核用的是 `HiVDHFMWV500R001-98MV310-TAG01`，即 VDH V5R6C1 + SCDV300C01）。把下行消息 / 上行消息 / list 地址按字地址（`>>2`）修补后不再触发 SMMU 报错，但 SCD 一直 `BUSY`，仍解码 0 帧。
+- **以太网需要 MV310 版 hieth 驱动**：内建 SPC050 `hieth` 驱动不识别 `_HI3798MV310`（内部 FEPHY 复位落进错误 LDO 分支），且内建 `hisilicon` PHY 驱动缺少 MV310 内部 FEPHY（s28v113，PHY ID `0x20669903`）条目，`eth0` 不会出现（`hieth: connect to port[0] PHY failed!`）。[`custom/hieth-mv310`](../custom/hieth-mv310/README.md) 把 MV310 SDK 的 `hi_eth` 驱动做成外部模块 `hi_eth_mv310.ko`，加载后能识别 PHY 2（`HiSilicon Festa s28v113`）并生成 `eth0`。
