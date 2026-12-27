@@ -65,6 +65,9 @@ jobs:
               -L"${OUT_DIR}/lib/share" -lhi_common -lhi_msp -lpthread -ldl -lrt -lm \
               -Wl,-rpath-link,"${OUT_DIR}/lib/share" -Wl,--allow-shlib-undefined \
               -o "${OUT_DIR}/custom_bin/vdec_test"
+            arm-histbv320-linux-gcc -O2 -Wall \
+              custom/tools/hi3798-led-netmon.c \
+              -o "${OUT_DIR}/custom_bin/hi3798-led-netmon"
           '
 
       - name: Package binary release tarball and checksums

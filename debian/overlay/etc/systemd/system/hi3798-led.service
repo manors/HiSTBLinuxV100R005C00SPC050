@@ -1,0 +1,13 @@
+[Unit]
+Description=Hi3798MV300 LED Status and Network Activity Monitor
+After=network-online.target multi-user.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hi3798-led-netmon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

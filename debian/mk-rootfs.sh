@@ -85,6 +85,7 @@ if [ -f "${REPO_ROOT}/source/msp/api/include/hi_mpi_vdec.h" ]; then
 fi
 [ -x "${OUT_DIR}/custom_bin/hi3798-hdmi-mode" ] && cp -a "${OUT_DIR}/custom_bin/hi3798-hdmi-mode" "${ROOTFS_DIR}/usr/local/sbin/"
 [ -x "${OUT_DIR}/custom_bin/vdec_test" ] && cp -a "${OUT_DIR}/custom_bin/vdec_test" "${ROOTFS_DIR}/usr/local/bin/"
+[ -x "${OUT_DIR}/custom_bin/hi3798-led-netmon" ] && cp -a "${OUT_DIR}/custom_bin/hi3798-led-netmon" "${ROOTFS_DIR}/usr/local/bin/"
 
 cp -a "${REPO_ROOT}/custom/"* "${ROOTFS_DIR}/opt/hisi-custom/"
 cp -a "${REPO_ROOT}/third_party/open_source/ffmpeg-4.3.7.tar.xz" "${ROOTFS_DIR}/opt/third_party/"
@@ -112,6 +113,7 @@ chroot "${ROOTFS_DIR}" systemctl enable \
     hi3798-display.service \
     hi3798-wifi.service \
     hi3798-bt.service \
+    hi3798-led.service \
     hi3798-x11.service || true
 
 # Safety check: ensure no sensitive user files exist
